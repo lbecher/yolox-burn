@@ -98,6 +98,8 @@ fn draw_boxes(
 }
 
 pub fn main() {
+    tracing_subscriber::fmt::init();
+    
     let start = Instant::now();
 
     // Parse arguments
