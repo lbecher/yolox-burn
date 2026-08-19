@@ -1,36 +1,19 @@
+use crate::{
+    blocks::{BaseConv, BaseConvConfig, ConvBlock, ConvBlockConfig, expand},
+    pafpn::FpnFeatures,
+};
 use burn::{
     module::Module,
     nn::{
-        conv::{Conv2d, Conv2dConfig},
         Initializer, PaddingConfig2d,
+        conv::{Conv2d, Conv2dConfig},
     },
-    tensor::{activation::sigmoid, backend::Backend, Device, Int, Shape, Tensor},
+    tensor::{Device, Tensor, activation::sigmoid, backend::Backend},
 };
 use itertools::{izip, multiunzip};
-use crate::{
-    blocks::{expand, BaseConv, BaseConvConfig, ConvBlock, ConvBlockConfig},
-    pafpn::FpnFeatures,
-};
 
-const STRIDES: [usize; 3] = [8, 16, 32];
 const IN_CHANNELS: [usize; 3] = [256, 512, 1024];
 const PRIOR_PROB: f64 = 1e-2;
-
-/// Create a 2D coordinate grid for the specified dimensions.
-/// Similar to [`numpy.indices`](https://numpy.org/doc/stable/reference/generated/numpy.indices.html)
-/// but specific to two dimensions.
-fn create_2d_grid<B: Backend>(x: usize, y: usize, device: &Device<B>) -> Tensor<B, 3, Int> {
-    let y_idx = Tensor::arange(0..y as i64, device)
-        .reshape::<2, _>(Shape::new([y, 1]))
-        .repeat_dim(1, x)
-        .reshape::<2, _>(Shape::new([y, x]));
-    let x_idx = Tensor::arange(0..x as i64, device)
-        .reshape::<2, _>(Shape::new([1, x])) // can only repeat with dim=1
-        .repeat_dim(0, y)
-        .reshape(Shape::new([y, x]));
-
-    Tensor::stack(vec![x_idx, y_idx], 2)
-}
 
 /// YOLOX head.
 #[derive(Module, Debug)]
@@ -48,18 +31,17 @@ impl<B: Backend> Head<B> {
         let features: [Tensor<B, 4>; 3] = [x.0, x.1, x.2];
 
         // Outputs for each feature map
-        let (outputs, shapes): (Vec<Tensor<B, 3>>, Vec<(usize, usize)>) = izip!(
+        let outputs: Vec<Tensor<B, 3>> = izip!(
             features,
             &self.stems,
             &self.cls_convs,
             &self.cls_preds,
             &self.reg_convs,
             &self.reg_preds,
-            &self.obj_preds,
-            &STRIDES
+            &self.obj_preds
         )
         .map(
-            |(feat, stem, cls_conv, cls_pred, reg_conv, reg_pred, obj_pred, _stride)| {
+            |(feat, stem, cls_conv, cls_pred, reg_conv, reg_pred, obj_pred)| {
                 let feat = stem.forward(feat);
 
                 let cls_feat = cls_conv.forward(feat.clone());
@@ -72,52 +54,26 @@ impl<B: Backend> Head<B> {
 
                 // Output [B, 5 + num_classes, num_anchors]
                 let out = Tensor::cat(vec![reg_out, sigmoid(obj_out), sigmoid(cls_out)], 1);
-                let [_, _, h, w] = out.dims();
-                (out.flatten(2, 3), (h, w))
+                out.flatten(2, 3)
             },
         )
-        .unzip();
+        .collect();
 
-        // 1. Concat all regression outputs
-        // 2. Permute shape to [B, num_anchors_total, 5 + num_classes]
-        // 3. Decode absolute bounding box values
-        self.decode(Tensor::cat(outputs, 2).swap_dims(2, 1), shapes.as_ref())
+        // Decode on the CPU after one device-to-host copy. This avoids building
+        // grid tensors and dispatching several tiny kernels for every image.
+        Tensor::cat(outputs, 2).swap_dims(2, 1)
     }
 
-    /// Decode bounding box absolute values from regression output offsets.
-    fn decode(&self, outputs: Tensor<B, 3>, shapes: &[(usize, usize)]) -> Tensor<B, 3> {
-        let device = outputs.device();
-        let [b, num_anchors, num_outputs] = outputs.dims();
-
-        let (grids, strides) = shapes
-            .iter()
-            .zip(STRIDES)
-            .map(|((h, w), stride)| {
-                // Grid (x, y) coordinates
-                let num_anchors = w * h;
-                let grid =
-                    create_2d_grid::<B>(*w, *h, &device).reshape(Shape::new([1, num_anchors, 2]));
-                let strides: Tensor<B, 3, Int> =
-                    Tensor::full(Shape::new([1, num_anchors, 1]), stride as i64, &device);
-
-                (grid, strides)
-            })
-            .unzip();
-
-        let grids = Tensor::cat(grids, 1).float();
-        let strides = Tensor::cat(strides, 1).float();
-
-        Tensor::cat(
-            vec![
-                // Add grid offset to center coordinates and scale to image dimensions
-                (outputs.clone().slice([0..b, 0..num_anchors, 0..2]) + grids) * strides.clone(),
-                // Decode `log` encoded boxes with `exp`and scale to image dimensions
-                outputs.clone().slice([0..b, 0..num_anchors, 2..4]).exp() * strides,
-                // Classification outputs
-                outputs.slice([0..b, 0..num_anchors, 4..num_outputs]),
-            ],
-            2,
-        )
+    pub fn fuse_for_inference(&mut self) {
+        for stem in &mut self.stems {
+            stem.fuse_for_inference();
+        }
+        for conv in &mut self.cls_convs {
+            conv.fuse_for_inference();
+        }
+        for conv in &mut self.reg_convs {
+            conv.fuse_for_inference();
+        }
     }
 }
 
@@ -155,12 +111,12 @@ impl HeadConfig {
 
                 let cls_pred =
                     Conv2dConfig::new([expand(hidden_channels, width), num_classes], [1, 1])
-                        .with_padding(PaddingConfig2d::Explicit(0, 0))
+                        .with_padding(PaddingConfig2d::Explicit(0, 0, 0, 0))
                         .with_initializer(Initializer::Constant { value: bias });
                 let reg_pred = Conv2dConfig::new([expand(hidden_channels, width), 4], [1, 1])
-                    .with_padding(PaddingConfig2d::Explicit(0, 0));
+                    .with_padding(PaddingConfig2d::Explicit(0, 0, 0, 0));
                 let obj_pred = Conv2dConfig::new([expand(hidden_channels, width), 1], [1, 1])
-                    .with_padding(PaddingConfig2d::Explicit(0, 0))
+                    .with_padding(PaddingConfig2d::Explicit(0, 0, 0, 0))
                     .with_initializer(Initializer::Constant { value: bias });
 
                 (stem, cls_conv, reg_conv, cls_pred, reg_pred, obj_pred)

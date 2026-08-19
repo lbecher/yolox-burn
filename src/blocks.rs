@@ -1,11 +1,11 @@
 use burn::{
     config::Config,
-    module::Module,
+    module::{Module, Param},
     nn::{
-        conv::{Conv2d, Conv2dConfig},
         BatchNorm, BatchNormConfig, PaddingConfig2d,
+        conv::{Conv2d, Conv2dConfig},
     },
-    tensor::{activation::silu, backend::Backend, Device, Tensor},
+    tensor::{Device, Tensor, activation::silu, backend::Backend},
 };
 
 /// Compute the number of channels based on the provided factor.
@@ -31,9 +31,16 @@ impl<B: Backend> Conv<B> {
             Self::DwsConv(conv) => conv.forward(x),
         }
     }
+
+    pub fn fuse_for_inference(&mut self) {
+        match self {
+            Self::BaseConv(conv) => conv.fuse_for_inference(),
+            Self::DwsConv(conv) => conv.fuse_for_inference(),
+        }
+    }
 }
 
-#[derive(Config)]
+#[derive(Config, Debug)]
 pub struct ConvConfig {
     in_channels: usize,
     out_channels: usize,
@@ -74,15 +81,42 @@ impl ConvConfig {
 #[derive(Module, Debug)]
 pub struct BaseConv<B: Backend> {
     conv: Conv2d<B>,
-    bn: BatchNorm<B, 2>,
+    bn: BatchNorm<B>,
+    fused: bool,
 }
 
 impl<B: Backend> BaseConv<B> {
     pub fn forward(&self, x: Tensor<B, 4>) -> Tensor<B, 4> {
         let x = self.conv.forward(x);
-        let x = self.bn.forward(x);
+        let x = if self.fused { x } else { self.bn.forward(x) };
 
         silu(x)
+    }
+
+    /// Fold BatchNorm into Conv2d for inference, removing one kernel dispatch.
+    pub fn fuse_for_inference(&mut self) {
+        if self.fused {
+            return;
+        }
+
+        let device = self.conv.weight.device();
+        let dtype = self.conv.weight.val().dtype();
+        let [out_channels, _, _, _] = self.conv.weight.shape().dims();
+        let scale =
+            self.bn.gamma.val() / (self.bn.running_var.value_sync() + self.bn.epsilon).sqrt();
+        let conv_bias = self
+            .conv
+            .bias
+            .as_ref()
+            .map(Param::val)
+            .unwrap_or_else(|| Tensor::zeros([out_channels], (&device, dtype)));
+
+        let weight = self.conv.weight.val() * scale.clone().reshape([out_channels, 1, 1, 1]);
+        let bias = self.bn.beta.val() + (conv_bias - self.bn.running_mean.value_sync()) * scale;
+
+        self.conv.weight = Param::from_tensor(weight);
+        self.conv.bias = Some(Param::from_tensor(bias));
+        self.fused = true;
     }
 }
 
@@ -106,7 +140,7 @@ impl BaseConvConfig {
 
         let conv = Conv2dConfig::new([in_channels, out_channels], [kernel_size, kernel_size])
             .with_stride([stride, stride])
-            .with_padding(PaddingConfig2d::Explicit(pad, pad))
+            .with_padding(PaddingConfig2d::Explicit(pad, pad, pad, pad))
             .with_groups(groups)
             .with_bias(false);
         let bn = BatchNormConfig::new(out_channels)
@@ -121,6 +155,7 @@ impl BaseConvConfig {
         BaseConv {
             conv: self.conv.init(device),
             bn: self.bn.init(device),
+            fused: false,
         }
     }
 }
@@ -137,6 +172,11 @@ impl<B: Backend> DwsConv<B> {
     pub fn forward(&self, x: Tensor<B, 4>) -> Tensor<B, 4> {
         let x = self.dconv.forward(x);
         self.pconv.forward(x)
+    }
+
+    pub fn fuse_for_inference(&mut self) {
+        self.dconv.fuse_for_inference();
+        self.pconv.fuse_for_inference();
     }
 }
 
@@ -173,40 +213,13 @@ pub struct Focus<B: Backend> {
 }
 
 impl<B: Backend> Focus<B> {
-    pub fn forward(&self, x: Tensor<B, 4>) -> Tensor<B, 4> {
-        let device = x.device();
-        let [_, _, h, w] = x.dims();
-
-        // Indexing
-        let top_idx = Tensor::arange_step(0..h as i64, 2, &device);
-        let bottom_idx = Tensor::arange_step(1..h as i64, 2, &device);
-        let left_idx = Tensor::arange_step(0..w as i64, 2, &device);
-        let right_idx = Tensor::arange_step(1..w as i64, 2, &device);
-
-        // patch_top_left = x[..., ::2, ::2]
-        let patch_top_left = x
-            .clone()
-            .select(2, top_idx.clone())
-            .select(3, left_idx.clone());
-        // patch_top_right = x[..., ::2, 1::2]
-        let patch_top_right = x.clone().select(2, top_idx).select(3, right_idx.clone());
-        // patch_bot_left = x[..., 1::2, ::2]
-        let patch_bottom_left = x.clone().select(2, bottom_idx.clone()).select(3, left_idx);
-        // patch_bot_right = x[..., 1::2, 1::2]
-        let patch_bottom_right = x.select(2, bottom_idx).select(3, right_idx);
-
-        // Shape (b,c,w,h) -> y(b,4c,w/2,h/2)
-        let x = Tensor::cat(
-            vec![
-                patch_top_left,
-                patch_bottom_left,
-                patch_top_right,
-                patch_bottom_right,
-            ],
-            1,
-        );
-
+    /// Forward an input that was already rearranged by the CPU preprocessor.
+    pub fn forward_focused(&self, x: Tensor<B, 4>) -> Tensor<B, 4> {
         self.conv.forward(x)
+    }
+
+    pub fn fuse_for_inference(&mut self) {
+        self.conv.fuse_for_inference();
     }
 }
 
@@ -243,6 +256,11 @@ impl<B: Backend> ConvBlock<B> {
         let x = self.conv0.forward(x);
         self.conv1.forward(x)
     }
+
+    pub fn fuse_for_inference(&mut self) {
+        self.conv0.fuse_for_inference();
+        self.conv1.fuse_for_inference();
+    }
 }
 
 /// [Dual convolution block](ConvBlock) configuration.
@@ -266,5 +284,24 @@ impl ConvBlockConfig {
             conv0: self.conv0.init(device),
             conv1: self.conv1.init(device),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::{backend::NdArray, tensor::Tolerance};
+
+    #[test]
+    fn batch_norm_folding_preserves_output() {
+        let device = Default::default();
+        let mut block = BaseConvConfig::new(3, 8, 3, 1, 1).init::<NdArray>(&device);
+        let input = Tensor::<NdArray, 4>::ones([1, 3, 16, 16], &device);
+
+        let expected = block.forward(input.clone()).into_data();
+        block.fuse_for_inference();
+        let actual = block.forward(input).into_data();
+
+        actual.assert_approx_eq::<f32>(&expected, Tolerance::absolute(1e-5));
     }
 }

@@ -1,10 +1,10 @@
 use burn::{
     module::Module,
     nn::pool::{MaxPool2d, MaxPool2dConfig},
-    tensor::{backend::Backend, Device, Tensor},
+    tensor::{Device, Tensor, backend::Backend},
 };
 
-use crate::blocks::{expand, BaseConv, BaseConvConfig, Conv, ConvConfig};
+use crate::blocks::{BaseConv, BaseConvConfig, Conv, ConvConfig, expand};
 
 pub(crate) const SPP_POOLING: [usize; 3] = [5, 9, 13];
 
@@ -28,6 +28,11 @@ impl<B: Backend> Bottleneck<B> {
         }
 
         x
+    }
+
+    pub fn fuse_for_inference(&mut self) {
+        self.conv1.fuse_for_inference();
+        self.conv2.fuse_for_inference();
     }
 }
 
@@ -88,6 +93,11 @@ impl<B: Backend> SppBottleneck<B> {
 
         self.conv2.forward(x)
     }
+
+    pub fn fuse_for_inference(&mut self) {
+        self.conv1.fuse_for_inference();
+        self.conv2.fuse_for_inference();
+    }
 }
 
 /// [SppBottleneck block](SppBottleneck) configuration.
@@ -111,7 +121,7 @@ impl SppBottleneckConfig {
                 let pad = k / 2;
                 MaxPool2dConfig::new([k, k])
                     .with_strides([1, 1])
-                    .with_padding(burn::nn::PaddingConfig2d::Explicit(pad, pad))
+                    .with_padding(burn::nn::PaddingConfig2d::Explicit(pad, pad, pad, pad))
             })
             .collect();
 
@@ -151,6 +161,15 @@ impl<B: Backend> CspBottleneck<B> {
         let x = Tensor::cat(vec![x1, x2], 1);
 
         self.conv3.forward(x)
+    }
+
+    pub fn fuse_for_inference(&mut self) {
+        self.conv1.fuse_for_inference();
+        self.conv2.fuse_for_inference();
+        self.conv3.fuse_for_inference();
+        for bottleneck in &mut self.m {
+            bottleneck.fuse_for_inference();
+        }
     }
 }
 

@@ -1,136 +1,129 @@
-use burn::tensor::{backend::Backend, ElementConversion, Tensor};
-// use itertools::Itertools; // unused
-
+#[derive(Clone, Debug)]
 pub struct BoundingBox {
     pub xmin: f32,
     pub ymin: f32,
     pub xmax: f32,
     pub ymax: f32,
     pub confidence: f32,
+    pub class_id: usize,
 }
 
-/// Non-maximum suppression (NMS) filters overlapping bounding boxes that have an intersection-over-
-/// union (IoU) greater or equal than the specified `iou_threshold` with previously selected boxes.
-///
-/// Boxes are filtered based on `score_threshold` and ranked based on their score. As such, lower
-/// scoring boxes are removed when overlapping with another (higher scoring) box.
-///
-/// # Arguments
-///
-/// * `boxes`: Bounding box coordinates. Shape: `[batch_size, num_boxes, 4]`.
-/// * `scores` - Classification scores for each box. Shape: `[batch_size, num_boxes, num_classes]`.
-/// * `iou_threshold` - Scalar threshold for IoU.
-/// * `score_threshold` - Scalar threshold for scores.
-///
-/// # Returns
-///
-/// Vector of bounding boxes grouped by class for each batch. The boxes are sorted in decreasing
-/// order of scores for each class.
-pub fn nms<B: Backend>(
-    boxes: Tensor<B, 3>,
-    scores: Tensor<B, 3>,
-    iou_threshold: f32,
+const STRIDES: [usize; 3] = [8, 16, 32];
+
+/// Decode and suppress YOLOX predictions with the same rules as yolox-ncnn.
+pub fn postprocess(
+    output: &[f32],
+    num_outputs: usize,
+    target_size: usize,
+    image_width: u32,
+    image_height: u32,
     score_threshold: f32,
-) -> Vec<Vec<Vec<BoundingBox>>> {
-    let [batch_size, num_boxes, num_classes] = scores.dims();
+    iou_threshold: f32,
+) -> Vec<BoundingBox> {
+    let num_classes = num_outputs - 5;
+    let scale = target_size as f32 / image_width.max(image_height) as f32;
+    let mut proposals = Vec::with_capacity(128);
+    let mut anchor = 0;
 
-    // Bounding boxes grouped by batch and by (maximum) class index
-    let mut bboxes = boxes
-        .iter_dim(0)
-        .zip(scores.iter_dim(0))
-        .enumerate()
-        // Per-batch
-        .map(|(_, (candidate_boxes, candidate_scores))| {
-            // Keep max scoring boxes only ([num_boxes, 1], [num_boxes, 1])
-            let (cls_score, cls_idx) = candidate_scores.squeeze::<2>(0).max_dim_with_indices(1);
-            let cls_score: Vec<_> = cls_score
-                .into_data()
-                .iter::<B::FloatElem>()
-                .map(|v| v.elem::<f32>())
-                .collect();
-            let cls_idx: Vec<_> = cls_idx
-                .into_data()
-                .iter::<B::IntElem>()
-                .map(|v| v.elem::<i64>() as usize)
-                .collect();
+    for stride in STRIDES {
+        let grid = target_size / stride;
+        for gy in 0..grid {
+            for gx in 0..grid {
+                let row = &output[anchor * num_outputs..(anchor + 1) * num_outputs];
+                let objectness = row[4];
+                anchor += 1;
 
-            // [num_boxes, 4]
-            let candidate_boxes: Vec<_> = candidate_boxes
-                .into_data()
-                .iter::<B::FloatElem>()
-                .map(|v| v.elem::<f32>())
-                .collect();
+                // Classification probabilities are in [0, 1]. Most YOLOX anchors
+                // can therefore be rejected without decoding boxes or scanning 80 classes.
+                if objectness <= score_threshold {
+                    continue;
+                }
+                let class_scores = &row[5..5 + num_classes];
+                if !class_scores
+                    .iter()
+                    .any(|class_score| objectness * class_score > score_threshold)
+                {
+                    continue;
+                }
 
-            // Per-class filtering based on score
-            (0..num_classes)
-                .map(|cls_id| {
-                    // [num_boxes, 1]
-                    let mut boxes: Vec<_> = (0..num_boxes)
-                        .filter_map(|box_idx| {
-                            let box_cls_idx = cls_idx[box_idx];
-                            if box_cls_idx != cls_id {
-                                return None;
-                            }
-                            let box_cls_score = cls_score[box_idx];
-                            if box_cls_score >= score_threshold {
-                                let bbox = &candidate_boxes[box_idx * 4..box_idx * 4 + 4];
-                                Some(BoundingBox {
-                                    xmin: bbox[0] - bbox[2] / 2.,
-                                    ymin: bbox[1] - bbox[3] / 2.,
-                                    xmax: bbox[0] + bbox[2] / 2.,
-                                    ymax: bbox[1] + bbox[3] / 2.,
-                                    confidence: box_cls_score,
-                                })
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    boxes.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap());
-                    boxes
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
+                let center_x = (row[0] + gx as f32) * stride as f32;
+                let center_y = (row[1] + gy as f32) * stride as f32;
+                let width = row[2].exp() * stride as f32;
+                let height = row[3].exp() * stride as f32;
+                let xmin = center_x - width * 0.5;
+                let ymin = center_y - height * 0.5;
 
-    for batch_bboxes in bboxes.iter_mut().take(batch_size) {
-        non_maximum_suppression(batch_bboxes, iou_threshold);
-    }
-
-    bboxes
-}
-
-/// Intersection over union of two bounding boxes.
-pub fn iou(b1: &BoundingBox, b2: &BoundingBox) -> f32 {
-    let b1_area = (b1.xmax - b1.xmin + 1.) * (b1.ymax - b1.ymin + 1.);
-    let b2_area = (b2.xmax - b2.xmin + 1.) * (b2.ymax - b2.ymin + 1.);
-    let i_xmin = b1.xmin.max(b2.xmin);
-    let i_xmax = b1.xmax.min(b2.xmax);
-    let i_ymin = b1.ymin.max(b2.ymin);
-    let i_ymax = b1.ymax.min(b2.ymax);
-    let i_area = (i_xmax - i_xmin + 1.).max(0.) * (i_ymax - i_ymin + 1.).max(0.);
-    i_area / (b1_area + b2_area - i_area)
-}
-
-/// Perform non-maximum suppression over boxes of the same class.
-pub fn non_maximum_suppression(bboxes: &mut [Vec<BoundingBox>], threshold: f32) {
-    for bboxes_for_class in bboxes.iter_mut() {
-        bboxes_for_class.sort_by(|b1, b2| b2.confidence.partial_cmp(&b1.confidence).unwrap());
-        let mut current_index = 0;
-        for index in 0..bboxes_for_class.len() {
-            let mut drop = false;
-            for prev_index in 0..current_index {
-                let iou = iou(&bboxes_for_class[prev_index], &bboxes_for_class[index]);
-                if iou > threshold {
-                    drop = true;
-                    break;
+                for (class_id, class_score) in class_scores.iter().enumerate() {
+                    let confidence = objectness * class_score;
+                    if confidence > score_threshold {
+                        proposals.push(BoundingBox {
+                            xmin: (xmin / scale).clamp(0.0, image_width.saturating_sub(1) as f32),
+                            ymin: (ymin / scale).clamp(0.0, image_height.saturating_sub(1) as f32),
+                            xmax: ((xmin + width) / scale)
+                                .clamp(0.0, image_width.saturating_sub(1) as f32),
+                            ymax: ((ymin + height) / scale)
+                                .clamp(0.0, image_height.saturating_sub(1) as f32),
+                            confidence,
+                            class_id,
+                        });
+                    }
                 }
             }
-            if !drop {
-                bboxes_for_class.swap(current_index, index);
-                current_index += 1;
+        }
+    }
+
+    proposals.sort_unstable_by(|a, b| b.confidence.total_cmp(&a.confidence));
+    non_maximum_suppression(proposals, iou_threshold)
+}
+
+fn non_maximum_suppression(sorted: Vec<BoundingBox>, threshold: f32) -> Vec<BoundingBox> {
+    let mut picked: Vec<BoundingBox> = Vec::with_capacity(sorted.len());
+    'candidate: for candidate in sorted {
+        for previous in &picked {
+            if iou(&candidate, previous) > threshold {
+                continue 'candidate;
             }
         }
-        bboxes_for_class.truncate(current_index);
+        picked.push(candidate);
+    }
+    picked
+}
+
+fn iou(a: &BoundingBox, b: &BoundingBox) -> f32 {
+    let intersection_width = (a.xmax.min(b.xmax) - a.xmin.max(b.xmin)).max(0.0);
+    let intersection_height = (a.ymax.min(b.ymax) - a.ymin.max(b.ymin)).max(0.0);
+    let intersection = intersection_width * intersection_height;
+    let area_a = (a.xmax - a.xmin).max(0.0) * (a.ymax - a.ymin).max(0.0);
+    let area_b = (b.xmax - b.xmin).max(0.0) * (b.ymax - b.ymin).max(0.0);
+    intersection / (area_a + area_b - intersection).max(f32::EPSILON)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suppresses_overlapping_boxes_across_classes_like_ncnn() {
+        let boxes = vec![
+            BoundingBox {
+                xmin: 0.0,
+                ymin: 0.0,
+                xmax: 10.0,
+                ymax: 10.0,
+                confidence: 0.9,
+                class_id: 0,
+            },
+            BoundingBox {
+                xmin: 1.0,
+                ymin: 1.0,
+                xmax: 11.0,
+                ymax: 11.0,
+                confidence: 0.8,
+                class_id: 1,
+            },
+        ];
+        let result = non_maximum_suppression(boxes, 0.45);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].class_id, 0);
     }
 }

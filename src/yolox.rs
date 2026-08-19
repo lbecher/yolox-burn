@@ -1,19 +1,45 @@
-use burn::{
-    module::{ConstantRecord, Module},
-    tensor::{backend::Backend, Device, Tensor},
-};
 use crate::{
-    bottleneck::SPP_POOLING,
     head::{Head, HeadConfig},
     pafpn::{Pafpn, PafpnConfig},
 };
+use burn::{
+    module::Module,
+    tensor::{DType, Device, Element, Tensor, backend::Backend},
+};
+use std::rc::Rc;
 
-#[cfg(feature = "pretrained")]
 use {
     crate::weights::{self, WeightsMeta},
-    burn::record::{FullPrecisionSettings, Recorder, RecorderError},
-    burn_import::pytorch::{LoadArgs, PyTorchFileRecorder},
+    burn_store::{
+        ModuleAdapter, ModuleSnapshot, ModuleStore, PyTorchToBurnAdapter, PytorchStore,
+        TensorSnapshot,
+    },
 };
+
+#[derive(Clone)]
+struct F32ToF16Adapter;
+
+impl ModuleAdapter for F32ToF16Adapter {
+    fn adapt(&self, snapshot: &TensorSnapshot) -> TensorSnapshot {
+        if snapshot.dtype != DType::F32 {
+            return snapshot.clone();
+        }
+
+        let data_fn = snapshot.clone_data_fn();
+        TensorSnapshot::from_closure(
+            Rc::new(move || Ok(data_fn()?.convert_dtype(DType::F16))),
+            DType::F16,
+            snapshot.shape.clone(),
+            snapshot.path_stack.clone().unwrap_or_default(),
+            snapshot.container_stack.clone().unwrap_or_default(),
+            snapshot.tensor_id.unwrap_or_default(),
+        )
+    }
+
+    fn clone_box(&self) -> Box<dyn ModuleAdapter> {
+        Box::new(self.clone())
+    }
+}
 
 /// [YOLOX](https://paperswithcode.com/method/yolox) object detection architecture.
 #[derive(Module, Debug)]
@@ -23,9 +49,14 @@ pub struct Yolox<B: Backend> {
 }
 
 impl<B: Backend> Yolox<B> {
-    pub fn forward(&self, x: Tensor<B, 4>) -> Tensor<B, 3> {
-        let features = self.backbone.forward(x);
+    pub fn forward_focused(&self, x: Tensor<B, 4>) -> Tensor<B, 3> {
+        let features = self.backbone.forward_focused(x);
         self.head.forward(features)
+    }
+
+    pub fn fuse_for_inference(&mut self) {
+        self.backbone.fuse_for_inference();
+        self.head.fuse_for_inference();
     }
 
     /// YOLOX-Nano from [`YOLOX: Exceeding YOLO Series in 2021`](https://arxiv.org/abs/2107.08430).
@@ -53,17 +84,24 @@ impl<B: Backend> Yolox<B> {
     /// # Returns
     ///
     /// A YOLOX-Nano module with pre-trained weights.
-    #[cfg(feature = "pretrained")]
     pub fn yolox_nano_pretrained(
         weights: weights::YoloxNano,
         device: &Device<B>,
-    ) -> Result<Self, RecorderError> {
+    ) -> Result<Self, String> {
+        Self::yolox_nano_pretrained_dtype(weights, B::FloatElem::dtype(), device)
+    }
+
+    pub fn yolox_nano_pretrained_dtype(
+        weights: weights::YoloxNano,
+        dtype: DType,
+        device: &Device<B>,
+    ) -> Result<Self, String> {
         let weights = weights.weights();
-        let record = Self::load_weights_record(&weights, device)?;
-
-        let model = Self::yolox_nano(weights.num_classes, device).load_record(record);
-
-        Ok(model)
+        Self::load_weights_dtype(
+            Self::yolox_nano(weights.num_classes, device),
+            &weights,
+            dtype,
+        )
     }
 
     /// YOLOX-Tiny from [`YOLOX: Exceeding YOLO Series in 2021`](https://arxiv.org/abs/2107.08430).
@@ -91,17 +129,24 @@ impl<B: Backend> Yolox<B> {
     /// # Returns
     ///
     /// A YOLOX-Tiny module with pre-trained weights.
-    #[cfg(feature = "pretrained")]
     pub fn yolox_tiny_pretrained(
         weights: weights::YoloxTiny,
         device: &Device<B>,
-    ) -> Result<Self, RecorderError> {
+    ) -> Result<Self, String> {
+        Self::yolox_tiny_pretrained_dtype(weights, B::FloatElem::dtype(), device)
+    }
+
+    pub fn yolox_tiny_pretrained_dtype(
+        weights: weights::YoloxTiny,
+        dtype: DType,
+        device: &Device<B>,
+    ) -> Result<Self, String> {
         let weights = weights.weights();
-        let record = Self::load_weights_record(&weights, device)?;
-
-        let model = Self::yolox_tiny(weights.num_classes, device).load_record(record);
-
-        Ok(model)
+        Self::load_weights_dtype(
+            Self::yolox_tiny(weights.num_classes, device),
+            &weights,
+            dtype,
+        )
     }
 
     /// YOLOX-S from [`YOLOX: Exceeding YOLO Series in 2021`](https://arxiv.org/abs/2107.08430).
@@ -129,17 +174,20 @@ impl<B: Backend> Yolox<B> {
     /// # Returns
     ///
     /// A YOLOX-S module with pre-trained weights.
-    #[cfg(feature = "pretrained")]
     pub fn yolox_s_pretrained(
         weights: weights::YoloxS,
         device: &Device<B>,
-    ) -> Result<Self, RecorderError> {
+    ) -> Result<Self, String> {
+        Self::yolox_s_pretrained_dtype(weights, B::FloatElem::dtype(), device)
+    }
+
+    pub fn yolox_s_pretrained_dtype(
+        weights: weights::YoloxS,
+        dtype: DType,
+        device: &Device<B>,
+    ) -> Result<Self, String> {
         let weights = weights.weights();
-        let record = Self::load_weights_record(&weights, device)?;
-
-        let model = Self::yolox_s(weights.num_classes, device).load_record(record);
-
-        Ok(model)
+        Self::load_weights_dtype(Self::yolox_s(weights.num_classes, device), &weights, dtype)
     }
 
     /// YOLOX-M from [`YOLOX: Exceeding YOLO Series in 2021`](https://arxiv.org/abs/2107.08430).
@@ -167,17 +215,12 @@ impl<B: Backend> Yolox<B> {
     /// # Returns
     ///
     /// A YOLOX-M module with pre-trained weights.
-    #[cfg(feature = "pretrained")]
     pub fn yolox_m_pretrained(
         weights: weights::YoloxM,
         device: &Device<B>,
-    ) -> Result<Self, RecorderError> {
+    ) -> Result<Self, String> {
         let weights = weights.weights();
-        let record = Self::load_weights_record(&weights, device)?;
-
-        let model = Self::yolox_m(weights.num_classes, device).load_record(record);
-
-        Ok(model)
+        Self::load_weights(Self::yolox_m(weights.num_classes, device), &weights)
     }
 
     /// YOLOX-L from [`YOLOX: Exceeding YOLO Series in 2021`](https://arxiv.org/abs/2107.08430).
@@ -205,17 +248,12 @@ impl<B: Backend> Yolox<B> {
     /// # Returns
     ///
     /// A YOLOX-L module with pre-trained weights.
-    #[cfg(feature = "pretrained")]
     pub fn yolox_l_pretrained(
         weights: weights::YoloxL,
         device: &Device<B>,
-    ) -> Result<Self, RecorderError> {
+    ) -> Result<Self, String> {
         let weights = weights.weights();
-        let record = Self::load_weights_record(&weights, device)?;
-
-        let model = Self::yolox_l(weights.num_classes, device).load_record(record);
-
-        Ok(model)
+        Self::load_weights(Self::yolox_l(weights.num_classes, device), &weights)
     }
 
     /// YOLOX-X from [`YOLOX: Exceeding YOLO Series in 2021`](https://arxiv.org/abs/2107.08430).
@@ -243,62 +281,57 @@ impl<B: Backend> Yolox<B> {
     /// # Returns
     ///
     /// A YOLOX-X module with pre-trained weights.
-    #[cfg(feature = "pretrained")]
     pub fn yolox_x_pretrained(
         weights: weights::YoloxX,
         device: &Device<B>,
-    ) -> Result<Self, RecorderError> {
+    ) -> Result<Self, String> {
         let weights = weights.weights();
-        let record = Self::load_weights_record(&weights, device)?;
-
-        let model = Self::yolox_x(weights.num_classes, device).load_record(record);
-
-        Ok(model)
+        Self::load_weights(Self::yolox_x(weights.num_classes, device), &weights)
     }
 
-    /// Load specified pre-trained PyTorch weights as a record.
-    fn load_weights_record(
-        weights: &weights::Weights,
-        device: &Device<B>,
-    ) -> Result<YoloxRecord<B>, RecorderError> {
-        // Download torch weights
-        let torch_weights = weights.download().map_err(|err| {
-            RecorderError::Unknown(format!("Could not download weights.\nError: {err}"))
-        })?;
+    /// Load the original YOLOX PyTorch checkpoint directly into the Rust model.
+    fn load_weights(model: Self, weights: &weights::Weights) -> Result<Self, String> {
+        Self::load_weights_dtype(model, weights, B::FloatElem::dtype())
+    }
 
-        // Load weights from torch state_dict
-        let load_args = LoadArgs::new(torch_weights)
-            // State dict contains "model", "amp", "optimizer", "start_epoch"
+    fn load_weights_dtype(
+        mut model: Self,
+        weights: &weights::Weights,
+        dtype: DType,
+    ) -> Result<Self, String> {
+        let torch_weights = weights
+            .download()
+            .map_err(|err| format!("Could not download weights: {err}"))?;
+
+        let mut store = PytorchStore::from_file(torch_weights)
             .with_top_level_key("model")
-            // Map backbone.C3_* -> backbone.c3_*
-            .with_key_remap("backbone\\.C3_(.+)", "backbone.c3_$1")
-            // Map backbone.backbone.dark[i].0.* -> backbone.backbone.dark[i].conv.*
-            .with_key_remap("(backbone\\.backbone\\.dark[2-5])\\.0\\.(.+)", "$1.conv.$2")
-            // Map backbone.backbone.dark[i].1.* -> backbone.backbone.dark[i].c3.*
-            .with_key_remap("(backbone\\.backbone\\.dark[2-4])\\.1\\.(.+)", "$1.c3.$2")
-            // Map backbone.backbone.dark5.1.* -> backbone.backbone.dark5.spp.*
-            .with_key_remap("(backbone\\.backbone\\.dark5)\\.1\\.(.+)", "$1.spp.$2")
-            // Map backbone.backbone.dark5.2.* -> backbone.backbone.dark5.c3.*
-            .with_key_remap("(backbone\\.backbone\\.dark5)\\.2\\.(.+)", "$1.c3.$2")
-            // Map head.{cls | reg}_convs.x.[i].* -> head.{cls | reg}_convs.x.conv[i].*
-            .with_key_remap(
+            .with_key_remapping("backbone\\.C3_(.+)", "backbone.c3_$1")
+            .with_key_remapping("(backbone\\.backbone\\.dark[2-5])\\.0\\.(.+)", "$1.conv.$2")
+            .with_key_remapping("(backbone\\.backbone\\.dark[2-4])\\.1\\.(.+)", "$1.c3.$2")
+            .with_key_remapping("(backbone\\.backbone\\.dark5)\\.1\\.(.+)", "$1.spp.$2")
+            .with_key_remapping("(backbone\\.backbone\\.dark5)\\.2\\.(.+)", "$1.c3.$2")
+            .with_key_remapping(
                 "(head\\.(cls|reg)_convs\\.[0-9]+)\\.([0-9]+)\\.(.+)",
                 "$1.conv$3.$4",
             );
 
-        let mut record: YoloxRecord<B> =
-            PyTorchFileRecorder::<FullPrecisionSettings>::new().load(load_args, device)?;
-
-        if let Some(ref mut spp) = record.backbone.backbone.dark5.spp {
-            // Handle the initialization for Vec<MaxPool2d>, which has no parameters.
-            // Without this, the vector would be initialized as empty and thus no MaxPool2d
-            // layers would be applied, which is incorrect.
-            if spp.m.is_empty() {
-                spp.m = vec![ConstantRecord; SPP_POOLING.len()];
-            }
+        let snapshots = store
+            .get_all_snapshots()
+            .map_err(|err| format!("Could not import PyTorch weights: {err}"))?
+            .values()
+            .cloned()
+            .collect();
+        let adapter: Box<dyn ModuleAdapter> = if dtype == DType::F16 {
+            Box::new(PyTorchToBurnAdapter.chain(F32ToF16Adapter))
+        } else {
+            Box::new(PyTorchToBurnAdapter)
+        };
+        let result = model.apply(snapshots, None, Some(adapter), true);
+        if !result.errors.is_empty() || !result.missing.is_empty() {
+            return Err(format!("Incomplete YOLOX checkpoint import:\n{result}"));
         }
-
-        Ok(record)
+        model.fuse_for_inference();
+        Ok(model)
     }
 }
 

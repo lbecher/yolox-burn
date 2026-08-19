@@ -1,16 +1,16 @@
+use crate::{
+    blocks::{BaseConv, BaseConvConfig, Conv, ConvConfig, expand},
+    bottleneck::{CspBottleneck, CspBottleneckConfig},
+    darknet::{CspDarknet, CspDarknetConfig},
+};
 use burn::{
     module::Module,
     tensor::{
+        Device, Tensor,
         backend::Backend,
         module::interpolate,
         ops::{InterpolateMode, InterpolateOptions},
-        Device, Tensor,
     },
-};
-use crate::{
-    blocks::{expand, BaseConv, BaseConvConfig, Conv, ConvConfig},
-    bottleneck::{CspBottleneck, CspBottleneckConfig},
-    darknet::{CspDarknet, CspDarknetConfig},
 };
 
 pub struct FpnFeatures<B: Backend>(pub Tensor<B, 4>, pub Tensor<B, 4>, pub Tensor<B, 4>);
@@ -32,7 +32,12 @@ pub struct Pafpn<B: Backend> {
 }
 
 impl<B: Backend> Pafpn<B> {
-    pub fn forward(&self, x: Tensor<B, 4>) -> FpnFeatures<B> {
+    pub fn forward_focused(&self, x: Tensor<B, 4>) -> FpnFeatures<B> {
+        let features = self.backbone.forward_focused(x);
+        self.forward_features(features)
+    }
+
+    fn forward_features(&self, features: crate::darknet::DarknetFeatures<B>) -> FpnFeatures<B> {
         fn upsample<B: Backend>(x_in: Tensor<B, 4>, scale: usize) -> Tensor<B, 4> {
             let [_, _, h, w] = x_in.dims();
             interpolate(
@@ -41,9 +46,6 @@ impl<B: Backend> Pafpn<B> {
                 InterpolateOptions::new(InterpolateMode::Nearest),
             )
         }
-
-        // Backbone features
-        let features = self.backbone.forward(x);
 
         let fpn_out0 = self.lateral_conv0.forward(features.2);
         let f_out0 = upsample(fpn_out0.clone(), 2);
@@ -64,6 +66,18 @@ impl<B: Backend> Pafpn<B> {
         let pan_out0 = self.c3_n4.forward(p_out0);
 
         FpnFeatures(pan_out2, pan_out1, pan_out0)
+    }
+
+    pub fn fuse_for_inference(&mut self) {
+        self.backbone.fuse_for_inference();
+        self.lateral_conv0.fuse_for_inference();
+        self.c3_n3.fuse_for_inference();
+        self.c3_n4.fuse_for_inference();
+        self.c3_p3.fuse_for_inference();
+        self.c3_p4.fuse_for_inference();
+        self.reduce_conv1.fuse_for_inference();
+        self.bu_conv1.fuse_for_inference();
+        self.bu_conv2.fuse_for_inference();
     }
 }
 

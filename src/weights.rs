@@ -4,11 +4,10 @@ pub struct Weights {
     pub(super) num_classes: usize,
 }
 
-#[cfg(feature = "pretrained")]
 mod downloader {
     use super::*;
     use burn::data::network::downloader;
-    use std::fs::{create_dir_all, File};
+    use std::fs::{File, create_dir_all};
     use std::io::Write;
     use std::path::PathBuf;
 

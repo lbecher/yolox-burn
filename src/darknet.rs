@@ -1,12 +1,12 @@
-use burn::{
-    module::Module,
-    tensor::{backend::Backend, Device, Tensor},
-};
-use core::cmp::max;
 use crate::{
-    blocks::{expand, Conv, ConvConfig, Focus, FocusConfig},
+    blocks::{Conv, ConvConfig, Focus, FocusConfig, expand},
     bottleneck::{CspBottleneck, CspBottleneckConfig, SppBottleneck, SppBottleneckConfig},
 };
+use burn::{
+    module::Module,
+    tensor::{Device, Tensor, backend::Backend},
+};
+use core::cmp::max;
 
 /// Darknet backbone feature maps.
 pub struct DarknetFeatures<B: Backend>(pub Tensor<B, 4>, pub Tensor<B, 4>, pub Tensor<B, 4>);
@@ -22,14 +22,26 @@ pub struct CspDarknet<B: Backend> {
 }
 
 impl<B: Backend> CspDarknet<B> {
-    pub fn forward(&self, x: Tensor<B, 4>) -> DarknetFeatures<B> {
-        let x = self.stem.forward(x);
+    pub fn forward_focused(&self, x: Tensor<B, 4>) -> DarknetFeatures<B> {
+        let x = self.stem.forward_focused(x);
+        self.forward_after_stem(x)
+    }
+
+    fn forward_after_stem(&self, x: Tensor<B, 4>) -> DarknetFeatures<B> {
         let x = self.dark2.forward(x);
         let f1 = self.dark3.forward(x);
         let f2 = self.dark4.forward(f1.clone());
         let f3 = self.dark5.forward(f2.clone());
 
         DarknetFeatures(f1, f2, f3)
+    }
+
+    pub fn fuse_for_inference(&mut self) {
+        self.stem.fuse_for_inference();
+        self.dark2.fuse_for_inference();
+        self.dark3.fuse_for_inference();
+        self.dark4.fuse_for_inference();
+        self.dark5.fuse_for_inference();
     }
 }
 
@@ -127,6 +139,14 @@ impl<B: Backend> CspBlock<B> {
         }
 
         self.c3.forward(x)
+    }
+
+    pub fn fuse_for_inference(&mut self) {
+        self.conv.fuse_for_inference();
+        if let Some(spp) = &mut self.spp {
+            spp.fuse_for_inference();
+        }
+        self.c3.fuse_for_inference();
     }
 }
 
